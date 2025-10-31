@@ -1,0 +1,490 @@
+#!/bin/sh
+#
+# tek-configure-lan — Manage LAN addressing and DHCP on Technicolor gateways
+# ------------------------------------------------------------------------------
+# Provides a guarded interface for adjusting the LAN IPv4 settings and the local
+# DHCP pool.  The script introspects existing UCI sections so it only touches
+# interfaces that actually exist, captures backups before applying changes, and
+# offers a dry-run / show mode for audits.
+#
+# Usage examples (run as root on the gateway):
+#   tek-configure-lan --ip 192.168.1.1 --netmask 255.255.255.0 --dhcp-start 100 --dhcp-limit 150
+#   tek-configure-lan --lan br-home --dhcp-disable --dry-run
+#   tek-configure-lan --show
+#
+# Dependencies: /bin/sh, uci, date, cp, mkdir, reload_config (optional), ifup
+# (optional), and BusyBox utilities shipped with Technicolor firmware.
+
+set -eu
+
+if (set -o pipefail 2>/dev/null); then
+    PIPEFAIL_ENABLED=1
+else
+    PIPEFAIL_ENABLED=0
+fi
+
+LAN_SECTION=""
+LAN_IP=""
+LAN_NETMASK=""
+LAN_GATEWAY=""
+LAN_DNS=""
+
+DHCP_SECTION=""
+DHCP_START=""
+DHCP_LIMIT=""
+DHCP_LEASE=""
+DHCP_ENABLE=""
+
+NO_RELOAD=0
+DRY_RUN=0
+FORCE_BACKUP=0
+SHOW_ONLY=0
+
+BACKUP_ROOT="/tmp"
+SUMMARY=""
+WARNINGS=""
+
+NETWORK_DIRTY=0
+DHCP_DIRTY=0
+
+log() {
+    printf '%s\n' "$*" >&2
+}
+
+warn() {
+    local message="$*"
+    WARNINGS="${WARNINGS}${message}\n"
+    log "WARNING: ${message}"
+}
+
+die() {
+    log "ERROR: $*"
+    exit 1
+}
+
+add_summary() {
+    SUMMARY="${SUMMARY}$*\n"
+}
+
+require_cmd() {
+    local cmd="$1"
+    command -v "$cmd" >/dev/null 2>&1 || die "Required command '$cmd' not found in PATH."
+}
+
+usage() {
+    cat <<'EOF'
+tek-configure-lan — Adjust LAN addressing and DHCP settings safely
+
+Options:
+  --lan NAME           Target LAN interface section (auto-detects when omitted).
+  --ip ADDRESS         Set LAN IPv4 address (e.g., 192.168.1.1).
+  --netmask MASK       Set IPv4 netmask (e.g., 255.255.255.0).
+  --gateway ADDRESS    Set LAN default gateway (rarely needed on bridges).
+  --dns LIST           Space-separated DNS servers (quoted string).
+  --dhcp-start N       First DHCP pool address (as offset from network start).
+  --dhcp-limit N       Number of leases handed out by DHCP.
+  --dhcp-leasetime T   DHCP lease duration (e.g., 12h, 1d).
+  --dhcp-enable        Ensure DHCP serves the LAN.
+  --dhcp-disable       Disable DHCP for the LAN.
+  --show               Display current LAN/DHCP configuration and exit.
+  --no-reload          Skip reload_config/ifup/dnsmasq reload.
+  --no-backup          Skip backups (implies --force).
+  --force              Continue if backups fail.
+  --dry-run            Print intended changes without applying them.
+  --help               Show this message.
+
+Examples:
+  tek-configure-lan --ip 192.168.10.1 --netmask 255.255.255.0 --dhcp-start 20 --dhcp-limit 100
+  tek-configure-lan --lan lan --dhcp-disable --dry-run
+  tek-configure-lan --show
+EOF
+}
+
+parse_args() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --lan)
+                [ "$#" -ge 2 ] || die "--lan requires a value."
+                LAN_SECTION="$2"
+                shift 2
+                ;;
+            --ip)
+                [ "$#" -ge 2 ] || die "--ip requires a value."
+                LAN_IP="$2"
+                shift 2
+                ;;
+            --netmask)
+                [ "$#" -ge 2 ] || die "--netmask requires a value."
+                LAN_NETMASK="$2"
+                shift 2
+                ;;
+            --gateway)
+                [ "$#" -ge 2 ] || die "--gateway requires a value."
+                LAN_GATEWAY="$2"
+                shift 2
+                ;;
+            --dns)
+                [ "$#" -ge 2 ] || die "--dns requires a value."
+                LAN_DNS="$2"
+                shift 2
+                ;;
+            --dhcp-start)
+                [ "$#" -ge 2 ] || die "--dhcp-start requires a value."
+                DHCP_START="$2"
+                shift 2
+                ;;
+            --dhcp-limit)
+                [ "$#" -ge 2 ] || die "--dhcp-limit requires a value."
+                DHCP_LIMIT="$2"
+                shift 2
+                ;;
+            --dhcp-leasetime)
+                [ "$#" -ge 2 ] || die "--dhcp-leasetime requires a value."
+                DHCP_LEASE="$2"
+                shift 2
+                ;;
+            --dhcp-enable)
+                [ -z "$DHCP_ENABLE" ] || die "Specify only one of --dhcp-enable/--dhcp-disable."
+                DHCP_ENABLE="enable"
+                shift
+                ;;
+            --dhcp-disable)
+                [ -z "$DHCP_ENABLE" ] || die "Specify only one of --dhcp-enable/--dhcp-disable."
+                DHCP_ENABLE="disable"
+                shift
+                ;;
+            --show)
+                SHOW_ONLY=1
+                shift
+                ;;
+            --no-reload)
+                NO_RELOAD=1
+                shift
+                ;;
+            --no-backup)
+                FORCE_BACKUP=1
+                BACKUP_ROOT=""
+                shift
+                ;;
+            --force)
+                FORCE_BACKUP=1
+                shift
+                ;;
+            --dry-run)
+                DRY_RUN=1
+                shift
+                ;;
+            --help|-h)
+                usage
+                exit 0
+                ;;
+            *)
+                die "Unknown option: $1 (use --help for usage)."
+                ;;
+        esac
+    done
+}
+
+verify_environment() {
+    [ "$(id -u 2>/dev/null || echo 0)" -eq 0 ] || die "Run this script as root on the gateway."
+    require_cmd uci
+    require_cmd date
+    require_cmd cp
+    require_cmd mkdir
+}
+
+detect_lan_section() {
+    local candidate proto type preferred
+    if [ -n "$LAN_SECTION" ]; then
+        uci -q show "network.${LAN_SECTION}" >/dev/null || die "network.${LAN_SECTION} section not found."
+        return 0
+    fi
+
+    preferred=""
+    for candidate in $(uci -q show network | grep '=interface$' | cut -d'.' -f2 | cut -d'=' -f1); do
+        if [ "$candidate" = "lan" ]; then
+            LAN_SECTION="$candidate"
+            return 0
+        fi
+        proto=$(uci -q get "network.${candidate}.proto" 2>/dev/null || printf '')
+        type=$(uci -q get "network.${candidate}.type" 2>/dev/null || printf '')
+        if [ "$proto" = "static" ] && [ "$type" = "bridge" ]; then
+            preferred="$candidate"
+        fi
+    done
+
+    if [ -n "$preferred" ]; then
+        LAN_SECTION="$preferred"
+        return 0
+    fi
+
+    die "Unable to auto-detect LAN section; specify with --lan."
+}
+
+detect_dhcp_section() {
+    local candidate iface
+    if ! uci -q show dhcp >/dev/null 2>&1; then
+        DHCP_SECTION=""
+        return 0
+    fi
+
+    if uci -q show "dhcp.${LAN_SECTION}" >/dev/null 2>&1; then
+        DHCP_SECTION="$LAN_SECTION"
+        return 0
+    fi
+
+    for candidate in $(uci -q show dhcp | grep '=dhcp$' | cut -d'.' -f2 | cut -d'=' -f1); do
+        iface=$(uci -q get "dhcp.${candidate}.interface" 2>/dev/null || printf '')
+        if [ "$iface" = "$LAN_SECTION" ]; then
+            DHCP_SECTION="$candidate"
+            return 0
+        fi
+    done
+
+    DHCP_SECTION=""
+}
+
+create_backup() {
+    [ "$DRY_RUN" -eq 0 ] || return 0
+    [ -n "$BACKUP_ROOT" ] || {
+        log "Skipping backups (--no-backup)."
+        return 0
+    }
+
+    local stamp backup_dir
+    stamp=$(date '+%Y%m%d-%H%M%S')
+    backup_dir="${BACKUP_ROOT}/tek-configure-lan-backup-${stamp}"
+    if ! mkdir -p "$backup_dir"; then
+        if [ "$FORCE_BACKUP" -eq 1 ]; then
+            warn "Backup directory creation failed; continuing due to --force."
+            return 0
+        fi
+        die "Failed to create backup directory '$backup_dir'."
+    fi
+
+    umask 077
+    if ! uci export network >"${backup_dir}/network.uciexport"; then
+        if [ "$FORCE_BACKUP" -eq 1 ]; then
+            warn "Unable to export network config; proceeding due to --force."
+        else
+            die "Failed to export network configuration."
+        fi
+    fi
+    if ! cp /etc/config/network "${backup_dir}/network.config"; then
+        if [ "$FORCE_BACKUP" -eq 1 ]; then
+            warn "Failed to copy /etc/config/network; proceeding due to --force."
+        else
+            die "Could not back up /etc/config/network."
+        fi
+    fi
+
+    if uci -q show dhcp >/dev/null 2>&1; then
+        if ! uci export dhcp >"${backup_dir}/dhcp.uciexport"; then
+            if [ "$FORCE_BACKUP" -eq 1 ]; then
+                warn "Unable to export DHCP config; continuing."
+            else
+                die "Failed to export DHCP configuration."
+            fi
+        fi
+        if ! cp /etc/config/dhcp "${backup_dir}/dhcp.config"; then
+            if [ "$FORCE_BACKUP" -eq 1 ]; then
+                warn "Failed to copy /etc/config/dhcp; continuing."
+            else
+                die "Could not back up /etc/config/dhcp."
+            fi
+        fi
+    fi
+
+    add_summary "Backup stored in ${backup_dir}"
+}
+
+print_current_config() {
+    local ip netmask gateway dns proto type bridge start limit lease ignore state
+
+    detect_lan_section
+    detect_dhcp_section
+
+    proto=$(uci -q get "network.${LAN_SECTION}.proto" 2>/dev/null || printf '')
+    type=$(uci -q get "network.${LAN_SECTION}.type" 2>/dev/null || printf '')
+    bridge=$(uci -q get "network.${LAN_SECTION}.ifname" 2>/dev/null || printf '')
+    ip=$(uci -q get "network.${LAN_SECTION}.ipaddr" 2>/dev/null || printf '')
+    netmask=$(uci -q get "network.${LAN_SECTION}.netmask" 2>/dev/null || printf '')
+    gateway=$(uci -q get "network.${LAN_SECTION}.gateway" 2>/dev/null || printf '')
+    dns=$(uci -q get "network.${LAN_SECTION}.dns" 2>/dev/null || printf '')
+
+    printf '=== LAN interface (%s) ===\n' "$LAN_SECTION"
+    printf '  proto=%s type=%s bridge_if=%s\n' "${proto:-unset}" "${type:-unset}" "${bridge:-unset}"
+    printf '  ipaddr=%s netmask=%s gateway=%s\n' "${ip:-unset}" "${netmask:-unset}" "${gateway:-unset}"
+    printf '  dns=%s\n' "${dns:-unset}"
+
+    if [ -n "$DHCP_SECTION" ]; then
+        start=$(uci -q get "dhcp.${DHCP_SECTION}.start" 2>/dev/null || printf '')
+        limit=$(uci -q get "dhcp.${DHCP_SECTION}.limit" 2>/dev/null || printf '')
+        lease=$(uci -q get "dhcp.${DHCP_SECTION}.leasetime" 2>/dev/null || printf '')
+        state=$(uci -q get "dhcp.${DHCP_SECTION}.ignore" 2>/dev/null || printf '0')
+        if [ "$state" = "1" ]; then
+            printf '=== DHCP (%s) === disabled\n' "$DHCP_SECTION"
+        else
+            printf '=== DHCP (%s) ===\n' "$DHCP_SECTION"
+            printf '  start=%s limit=%s leasetime=%s\n' "${start:-unset}" "${limit:-unset}" "${lease:-unset}"
+        fi
+    else
+        printf '=== DHCP === no matching section found ===\n'
+    fi
+    printf '=== end ===\n'
+}
+
+uci_set_value() {
+    local key="$1" value="$2"
+    if [ "$DRY_RUN" -eq 0 ]; then
+        uci set "${key}=${value}"
+    else
+        log "[dry-run] would set ${key}=${value}"
+    fi
+}
+
+apply_network_changes() {
+    local changed=0
+    if [ -n "$LAN_IP" ]; then
+        uci_set_value "network.${LAN_SECTION}.ipaddr" "$LAN_IP"
+        changed=1
+    fi
+    if [ -n "$LAN_NETMASK" ]; then
+        uci_set_value "network.${LAN_SECTION}.netmask" "$LAN_NETMASK"
+        changed=1
+    fi
+    if [ -n "$LAN_GATEWAY" ]; then
+        uci_set_value "network.${LAN_SECTION}.gateway" "$LAN_GATEWAY"
+        changed=1
+    fi
+    if [ -n "$LAN_DNS" ]; then
+        uci_set_value "network.${LAN_SECTION}.dns" "$LAN_DNS"
+        changed=1
+    fi
+    if [ "$changed" -eq 1 ]; then
+        NETWORK_DIRTY=1
+        add_summary "Updated network.${LAN_SECTION} addressing settings."
+    else
+        add_summary "No LAN address changes requested."
+    fi
+}
+
+apply_dhcp_changes() {
+    local changed=0
+
+    [ -n "$DHCP_SECTION" ] || {
+        if [ -n "$DHCP_START$DHCP_LIMIT$DHCP_LEASE$DHCP_ENABLE" ]; then
+            warn "DHCP settings requested but no dhcp.${LAN_SECTION} section exists."
+        else
+            add_summary "DHCP configuration unchanged (no section detected)."
+        fi
+        return 0
+    }
+
+    if [ -n "$DHCP_START" ]; then
+        uci_set_value "dhcp.${DHCP_SECTION}.start" "$DHCP_START"
+        changed=1
+    fi
+    if [ -n "$DHCP_LIMIT" ]; then
+        uci_set_value "dhcp.${DHCP_SECTION}.limit" "$DHCP_LIMIT"
+        changed=1
+    fi
+    if [ -n "$DHCP_LEASE" ]; then
+        uci_set_value "dhcp.${DHCP_SECTION}.leasetime" "$DHCP_LEASE"
+        changed=1
+    fi
+    if [ -n "$DHCP_ENABLE" ]; then
+        if [ "$DHCP_ENABLE" = "enable" ]; then
+            uci_set_value "dhcp.${DHCP_SECTION}.ignore" "0"
+            changed=1
+        else
+            uci_set_value "dhcp.${DHCP_SECTION}.ignore" "1"
+            changed=1
+        fi
+    fi
+
+    if [ "$changed" -eq 1 ]; then
+        DHCP_DIRTY=1
+        add_summary "Updated dhcp.${DHCP_SECTION} options."
+    else
+        add_summary "No DHCP changes requested."
+    fi
+}
+
+commit_and_reload() {
+    if [ "$DRY_RUN" -eq 0 ]; then
+        if [ "$NETWORK_DIRTY" -eq 1 ]; then
+            uci commit network || die "uci commit network failed."
+        fi
+        if [ "$DHCP_DIRTY" -eq 1 ]; then
+            uci commit dhcp || die "uci commit dhcp failed."
+        fi
+    fi
+
+    [ "$DRY_RUN" -eq 0 ] || return 0
+    [ "$NO_RELOAD" -eq 0 ] || {
+        add_summary "Reload skipped (per option)."
+        return 0
+    }
+
+    if [ "$NETWORK_DIRTY" -eq 1 ]; then
+        if command -v reload_config >/dev/null 2>&1; then
+            if ! reload_config >/dev/null 2>&1; then
+                warn "reload_config reported an error; LAN changes committed but may require manual reload."
+            fi
+        elif command -v /sbin/reload_config >/dev/null 2>&1; then
+            if ! /sbin/reload_config >/dev/null 2>&1; then
+                warn "/sbin/reload_config failed; consider rebooting."
+            fi
+        else
+            warn "reload_config helper not available; run 'ifup ${LAN_SECTION}' manually."
+        fi
+        if command -v ifup >/dev/null 2>&1; then
+            if ! ifup "$LAN_SECTION" >/dev/null 2>&1; then
+                warn "ifup ${LAN_SECTION} failed; connectivity may require manual intervention."
+            fi
+        fi
+    fi
+
+    if [ "$DHCP_DIRTY" -eq 1 ]; then
+        if [ -x /etc/init.d/dnsmasq ]; then
+            if ! /etc/init.d/dnsmasq reload >/dev/null 2>&1; then
+                warn "dnsmasq reload failed; consider restarting the service."
+            fi
+        else
+            warn "dnsmasq init script not found; restart DHCP service manually."
+        fi
+    fi
+}
+
+print_report() {
+    printf '\n=== tek-configure-lan report ===\n'
+    if [ -n "$SUMMARY" ]; then
+        printf '%s' "$SUMMARY"
+    else
+        printf 'No changes were staged.\n'
+    fi
+    if [ -n "$WARNINGS" ]; then
+        printf '\nWarnings:\n'
+        printf '%s' "$WARNINGS"
+    fi
+    printf '=== end ===\n'
+}
+
+parse_args "$@"
+verify_environment
+detect_lan_section
+detect_dhcp_section
+
+if [ "$SHOW_ONLY" -eq 1 ]; then
+    print_current_config
+    exit 0
+fi
+
+create_backup
+apply_network_changes
+apply_dhcp_changes
+commit_and_reload
+print_report
+
+exit 0

@@ -1,0 +1,449 @@
+#!/bin/sh
+#
+# tek-opkg-fix — Repair opkg TLS support on Technicolor factory firmware
+# ------------------------------------------------------------------------------
+# This helper gathers diagnostics, checks if opkg can refresh feeds, and when
+# TLS downloads fail it bootstraps the required libustream + CA bundle by
+# fetching the packages via plain HTTP with wget/curl before retrying opkg.
+
+set -eu
+
+if (set -o pipefail) 2>/dev/null; then
+    PIPEFAIL_ENABLED=1
+else
+    PIPEFAIL_ENABLED=0
+fi
+
+DRY_RUN=0
+NO_RELOAD=0
+WORKDIR=""
+FEED_NAME=""
+FEED_URL=""
+FETCHER=""
+TLS_FLAVOR=""
+PACKAGES_INDEX=""
+LOGFILE=""
+SUMMARY=""
+WARNINGS=""
+OVERRIDE_REPO=""
+
+log() {
+    printf '%s\n' "$*" >&2
+}
+
+warn() {
+    local message="$*"
+    WARNINGS="${WARNINGS}${message}\n"
+    log "warn: ${message}"
+}
+
+err() {
+    log "error: $*"
+    exit 1
+}
+
+add_summary() {
+    SUMMARY="${SUMMARY}$*\n"
+}
+
+usage() {
+    cat <<'EOF'
+tek-opkg-fix — Diagnose and repair opkg TLS failures
+
+Usage: tek-opkg-fix [options]
+
+Options:
+  --repo URL        Override feed URL used to fetch packages (default: base feed from opkg.conf).
+  --workdir DIR     Use specific working directory (default: mktemp under /tmp).
+  --dry-run         Show planned actions without downloading or installing packages.
+  --no-reload       Reserved for compatibility (no services are reloaded today).
+  -h, --help        Display this help and exit.
+
+The script collects system info, tests `opkg update`, and when HTTPS transport
+fails it bootstraps libustream + CA certificates using plain HTTP downloads.
+EOF
+}
+
+parse_args() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --repo)
+                [ "$#" -ge 2 ] || err "--repo requires an argument."
+                OVERRIDE_REPO="$2"
+                shift 2
+                ;;
+            --workdir)
+                [ "$#" -ge 2 ] || err "--workdir requires an argument."
+                WORKDIR="$2"
+                shift 2
+                ;;
+            --dry-run)
+                DRY_RUN=1
+                shift
+                ;;
+            --no-reload)
+                NO_RELOAD=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --)
+                shift
+                break
+                ;;
+            *)
+                err "unknown option: $1"
+                ;;
+        esac
+    done
+
+    if [ "$#" -gt 0 ]; then
+        err "unexpected argument: $1"
+    fi
+}
+
+need() {
+    local cmd="$1"
+    command -v "$cmd" >/dev/null 2>&1 || err "missing required tool: $cmd"
+}
+
+ensure_root() {
+    [ "$(id -u)" -eq 0 ] || err "root required (id -u != 0)."
+}
+
+select_fetcher() {
+    if command -v wget >/dev/null 2>&1; then
+        FETCHER="wget"
+        return 0
+    fi
+    if command -v curl >/dev/null 2>&1; then
+        FETCHER="curl"
+        return 0
+    fi
+    err "neither wget nor curl available; cannot download packages."
+}
+
+create_workdir() {
+    if [ -n "$WORKDIR" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            add_summary "Dry-run: would create workdir at $WORKDIR"
+            return 0
+        fi
+        mkdir -p "$WORKDIR" || err "unable to create workdir: $WORKDIR"
+        return 0
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        WORKDIR="/tmp/tek-opkg-fix.dry-run"
+        add_summary "Dry-run: would create temporary workdir under $WORKDIR"
+        return 0
+    fi
+
+    need mktemp
+    WORKDIR=$(mktemp -d /tmp/tek-opkg-fix.XXXXXX) || err "mktemp failed."
+}
+
+cleanup() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        return 0
+    fi
+    if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
+        rm -rf "$WORKDIR"
+    fi
+}
+
+trap cleanup EXIT INT TERM
+
+gather_system_info() {
+    log "Collecting system diagnostics..."
+    if [ -f /etc/openwrt_release ]; then
+        log "openwrt_release: $(tr '\n' ' ' </etc/openwrt_release)"
+    fi
+    log "uname: $(uname -a 2>/dev/null || echo unknown)"
+    if opkg --version >/dev/null 2>&1; then
+        log "opkg: $(opkg --version 2>/dev/null | head -n 1)"
+    fi
+    if opkg print-architecture >/dev/null 2>&1; then
+        log "architectures:"
+        opkg print-architecture 2>/dev/null | sed 's/^/  /'
+    fi
+    if opkg list-installed >/dev/null 2>&1; then
+        log "libustream installed:"
+        local libs
+        libs=$(opkg list-installed 'libustream*' 2>/dev/null || true)
+        if [ -n "$libs" ]; then
+            printf '%s\n' "$libs" | sed 's/^/  /'
+        else
+            log "  none"
+        fi
+    fi
+}
+
+opkg_update() {
+    LOGFILE="$WORKDIR/opkg-update.log"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log "DRY-RUN: skipping opkg update check."
+        return 1
+    fi
+
+    log "Testing opkg update..."
+    if opkg update >"$LOGFILE" 2>&1; then
+        add_summary "opkg update succeeded; no remediation required."
+        return 0
+    fi
+
+    warn "opkg update failed; captured log at $LOGFILE"
+    tail -n 20 "$LOGFILE" >&2 || true
+    return 1
+}
+
+detect_feed() {
+    if [ -n "$OVERRIDE_REPO" ]; then
+        FEED_URL="$OVERRIDE_REPO"
+        FEED_NAME="override"
+        log "Using override feed: $FEED_URL"
+        return 0
+    fi
+
+    local line
+    line=$(awk '
+        $1 ~ /^src/ {
+            if (!best_line) { best_line = $0 }
+            if (tolower($2) ~ /base/) { best_line = $0; exit }
+        }
+        END { if (best_line) print best_line; }
+    ' /etc/opkg.conf /etc/opkg/*.conf 2>/dev/null) || true
+
+    if [ -z "$line" ]; then
+        err "unable to locate an opkg feed in /etc/opkg.conf."
+    fi
+
+    FEED_NAME=$(printf '%s\n' "$line" | awk '{print $2}')
+    FEED_URL=$(printf '%s\n' "$line" | awk '{print $3}')
+
+    [ -n "$FEED_URL" ] || err "feed entry missing URL."
+    log "Selected feed '$FEED_NAME' at $FEED_URL"
+}
+
+convert_to_http() {
+    case "$1" in
+        https://*)
+            printf 'http://%s\n' "${1#https://}"
+            ;;
+        *)
+            printf '%s\n' "$1"
+            ;;
+    esac
+}
+
+fetch_url() {
+    local url="$1"
+    local dest="$2"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        add_summary "Dry-run: would download $url -> $dest"
+        return 0
+    fi
+
+    log "Downloading $url"
+    if [ "$FETCHER" = "wget" ]; then
+        if ! wget -O "$dest" "$url" >/dev/null 2>&1; then
+            rm -f "$dest"
+            return 1
+        fi
+        return 0
+    fi
+
+    if curl -fsSL -o "$dest" "$url" 2>/dev/null; then
+        return 0
+    fi
+
+    rm -f "$dest"
+    return 1
+}
+
+download_packages_index() {
+    PACKAGES_INDEX="$WORKDIR/Packages"
+    local gz="$WORKDIR/Packages.gz"
+    local primary="${FEED_URL%/}/Packages.gz"
+    local fallback
+    fallback=$(convert_to_http "$primary")
+
+    if fetch_url "$primary" "$gz"; then
+        :
+    elif [ "$fallback" != "$primary" ] && fetch_url "$fallback" "$gz"; then
+        warn "Fell back to HTTP mirror for Packages.gz"
+    else
+        err "failed to download Packages.gz from $primary"
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        return 0
+    fi
+
+    need gzip
+    if ! gzip -dc "$gz" >"$PACKAGES_INDEX"; then
+        err "unable to unpack Packages.gz"
+    fi
+}
+
+determine_tls_flavor() {
+    TLS_FLAVOR=""
+    local installed
+
+    installed=$(opkg list-installed 2>/dev/null || true)
+    if printf '%s\n' "$installed" | grep -q '^libopenssl'; then
+        TLS_FLAVOR="openssl"
+    elif printf '%s\n' "$installed" | grep -q '^libpolarssl'; then
+        TLS_FLAVOR="polarssl"
+    elif printf '%s\n' "$installed" | grep -q '^libmbedtls'; then
+        TLS_FLAVOR="mbedtls"
+    fi
+
+    if [ -z "$TLS_FLAVOR" ]; then
+        TLS_FLAVOR="openssl"
+    fi
+
+    log "Selected TLS flavor: $TLS_FLAVOR"
+}
+
+package_filename_from_index() {
+    local pkg="$1"
+    awk -v target="$pkg" '
+        $1 == "Package:" { current = $2; block = "" }
+        { block = block $0 "\n" }
+        $1 == "" {
+            if (current == target) {
+                print block
+                exit
+            }
+        }
+        END {
+            if (current == target) print block
+        }
+    ' "$PACKAGES_INDEX" | awk '
+        /^Filename:/ { print $2 }
+    ' | head -n 1
+}
+
+download_and_install_package() {
+    local pkg="$1"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        add_summary "Dry-run: would install package $pkg"
+        return 0
+    fi
+
+    local filename
+    filename=$(package_filename_from_index "$pkg")
+
+    if [ -z "$filename" ]; then
+        err "package $pkg not found in Packages index."
+    fi
+
+    local url="${FEED_URL%/}/$filename"
+    local fallback
+    fallback=$(convert_to_http "$url")
+    local dest="$WORKDIR/${filename##*/}"
+
+    if fetch_url "$url" "$dest"; then
+        :
+    elif [ "$fallback" != "$url" ] && fetch_url "$fallback" "$dest"; then
+        warn "Fell back to HTTP for $pkg"
+    else
+        err "failed to download package payload for $pkg"
+    fi
+
+    log "Installing $pkg from $dest"
+    if ! opkg install --force-reinstall "$dest"; then
+        err "opkg install failed for $pkg"
+    fi
+    add_summary "Installed $pkg from side-loaded package."
+}
+
+fix_opkg_tls() {
+    determine_tls_flavor
+
+    local targets="libustream-${TLS_FLAVOR}"
+    if ! opkg list-installed 2>/dev/null | grep -q '^ca-certificates'; then
+        targets="$targets ca-certificates"
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        add_summary "Dry-run: would download Packages.gz from $FEED_URL"
+        add_summary "Dry-run: will target packages: $targets"
+        return 0
+    fi
+
+    download_packages_index
+
+    local pkg
+    for pkg in $targets; do
+        if opkg list-installed 2>/dev/null | grep -q "^$pkg"; then
+            warn "$pkg already installed; forcing reinstall from downloaded copy."
+        fi
+        download_and_install_package "$pkg"
+    done
+}
+
+retry_opkg_update() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        add_summary "Dry-run: would re-run opkg update after repairs."
+        return 0
+    fi
+
+    log "Retrying opkg update..."
+    if opkg update >"$LOGFILE" 2>&1; then
+        add_summary "opkg update succeeded after remediation."
+        return 0
+    fi
+
+    warn "opkg update still failing; last lines:"
+    tail -n 20 "$LOGFILE" >&2 || true
+    return 1
+}
+
+print_report() {
+    printf '\n=== tek-opkg-fix summary ===\n'
+    if [ -n "$SUMMARY" ]; then
+        printf '%s' "$SUMMARY"
+    else
+        printf 'No actions recorded.\n'
+    fi
+    if [ -n "$WARNINGS" ]; then
+        printf '\nWarnings:\n'
+        printf '%s' "$WARNINGS"
+    fi
+    printf '=== end ===\n'
+}
+
+main() {
+    parse_args "$@"
+    ensure_root
+    need opkg
+    need awk
+    need sed
+    need tail
+    need head
+    need tr
+    need uname
+    need grep
+
+    select_fetcher
+    create_workdir
+    gather_system_info
+
+    if opkg_update; then
+        print_report
+        exit 0
+    fi
+
+    detect_feed
+    fix_opkg_tls
+    retry_opkg_update || true
+    print_report
+}
+
+main "$@"

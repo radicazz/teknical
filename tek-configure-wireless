@@ -1,0 +1,507 @@
+#!/bin/sh
+#
+# tek-configure-wireless — Batch-update Technicolor TG789vac Wi-Fi SSIDs/PSKs
+# ------------------------------------------------------------------------------
+# This script is designed for rooted Technicolor gateways that rely on BusyBox
+# userland and the OpenWrt/uci configuration stack.  It rewrites every enabled
+# access-point interface (2.4 GHz + 5 GHz, primary + guest) in one shot using a
+# consistent naming scheme:
+#   * Primary SSIDs use the base name provided via --base-ssid.
+#   * 2.4 GHz radios additionally get the suffix stored in TWOFOUR_SUFFIX.
+#   * Guest SSIDs are prefixed with GUEST_PREFIX (default: "guest_").
+#   * Guest passphrases add GUEST_PASS_SUFFIX (default: "_guest").
+# The script keeps safety at the forefront by validating prerequisites, making
+# an immediate backup of the wireless configuration, supporting a dry-run mode,
+# and reporting every change before committing.
+#
+# Usage examples (run as root on the gateway):
+#   tek-configure-wireless --base-ssid myhome --base-pass S3cretKey
+#   tek-configure-wireless --base-ssid myhome --base-pass S3cretKey --dry-run
+#   tek-configure-wireless --show
+#
+# Dependencies: /bin/sh, uci, date, cp, mkdir, wifi (for reload) and standard
+# BusyBox utilities that ship with Technicolor firmware (2016-era releases).
+
+set -eu
+
+# Enable pipefail if supported (BusyBox ash added it mid-2017).
+if (set -o pipefail 2>/dev/null); then
+    PIPEFAIL_ENABLED=1
+else
+    PIPEFAIL_ENABLED=0
+fi
+
+# Global defaults (overridable via CLI).
+BASE_SSID=""
+BASE_PASS=""
+TWOFOUR_SUFFIX="_2g"
+GUEST_PREFIX="guest_"
+GUEST_PASS_SUFFIX="_guest"
+NO_RELOAD=0
+DRY_RUN=0
+FORCE_BACKUP=0
+SHOW_ONLY=0
+
+BACKUP_ROOT="/tmp"
+SUMMARY=""
+WARNINGS=""
+
+# --- Utility helpers ----------------------------------------------------------
+
+log() {
+    # Log informational messages to stderr so stdout stays clean for scripts.
+    printf '%s\n' "$*" >&2
+}
+
+warn() {
+    # Collect warnings for the final report and display immediately.
+    local message="$*"
+    WARNINGS="${WARNINGS}${message}\n"
+    log "WARNING: ${message}"
+}
+
+die() {
+    log "ERROR: $*"
+    exit 1
+}
+
+add_summary() {
+    SUMMARY="${SUMMARY}$*\n"
+}
+
+mask_secret() {
+    # Mask secrets for reporting; leave last 4 chars visible when possible.
+    local value="$1"
+    local length=${#value}
+    if [ "$length" -eq 0 ]; then
+        printf '%s' 'unset'
+        return 0
+    fi
+    if [ "$length" -le 4 ]; then
+        printf '%s' '***'
+        return 0
+    fi
+    local tail=${value#${value%????}}
+    printf '%s' "****${tail}"
+}
+
+require_cmd() {
+    # Ensure a command exists in PATH; bail out early if missing.
+    local cmd="$1"
+    command -v "$cmd" >/dev/null 2>&1 || die "Required command '$cmd' not found in PATH."
+}
+
+print_current_config() {
+    # Provide a concise view of wireless devices and interfaces.
+    local radio iface device mode ssid network band is_guest state ap_section \
+        security pass channel standard enabled
+
+    printf '=== Wireless radios ===\n'
+    for radio in $(uci -q show wireless | grep '=wifi-device$' | cut -d'.' -f2 | cut -d'=' -f1); do
+        standard=$(uci -q get "wireless.${radio}.standard" 2>/dev/null || printf '')
+        channel=$(uci -q get "wireless.${radio}.channel" 2>/dev/null || printf '')
+        state=$(uci -q get "wireless.${radio}.state" 2>/dev/null || printf '0')
+        enabled='disabled'
+        [ "$state" = "1" ] && enabled='enabled'
+        printf '  %s: standard=%s channel=%s %s\n' "$radio" "${standard:-unknown}" "${channel:-auto}" "$enabled"
+    done
+
+    printf '\n=== Wireless interfaces ===\n'
+    for iface in $(uci -q show wireless | grep '=wifi-iface$' | cut -d'.' -f2 | cut -d'=' -f1); do
+        mode=$(uci -q get "wireless.${iface}.mode" 2>/dev/null || printf '')
+        [ "$mode" = "ap" ] || continue
+        device=$(uci -q get "wireless.${iface}.device" 2>/dev/null || printf '')
+        ssid=$(uci -q get "wireless.${iface}.ssid" 2>/dev/null || printf '')
+        network=$(uci -q get "wireless.${iface}.network" 2>/dev/null || printf '')
+        state=$(uci -q get "wireless.${iface}.state" 2>/dev/null || printf '0')
+        band=$(detect_band "$device")
+        is_guest=$(is_guest_iface "$iface")
+        ap_section=$(find_ap_for_iface "$iface" || printf '')
+        security='n/a'
+        pass=''
+        if [ -n "$ap_section" ]; then
+            security=$(uci -q get "wireless.${ap_section}.security_mode" 2>/dev/null || printf 'unknown')
+            pass=$(uci -q get "wireless.${ap_section}.wpa_psk_key" 2>/dev/null || printf '')
+            if [ -z "$pass" ]; then
+                pass=$(uci -q get "wireless.${ap_section}.wep_key" 2>/dev/null || printf '')
+            fi
+        fi
+        printf '  iface=%s device=%s band=%s guest=%s state=%s network=%s\n' \
+            "$iface" "${device:-unknown}" "$band" "$is_guest" "$state" "${network:-unset}"
+        printf '      ssid=%s security=%s psk=%s\n' \
+            "${ssid:-unset}" "$security" "$(mask_secret "$pass")"
+    done
+    printf '=== end ===\n'
+}
+
+# --- Argument parsing ---------------------------------------------------------
+
+usage() {
+    cat <<'EOF'
+tek-configure-wireless — rewrite Technicolor Wi-Fi SSIDs and passphrases in bulk
+
+Options:
+  --base-ssid NAME      Base name for primary SSIDs (required).
+  --base-pass PASS      Base passphrase for primary networks (required to update passwords).
+  --guest-prefix PREF   Override guest SSID prefix (default: guest_).
+  --guest-pass-suffix SFX  Override guest passphrase suffix (default: _guest).
+  --24g-suffix SFX      Override suffix for 2.4 GHz SSIDs (default: _2g).
+  --show                Display current wireless configuration and exit.
+  --no-reload           Do not run 'wifi reload' after committing changes.
+  --no-backup           Skip automatic backup (not recommended; implies --force).
+  --force               Proceed even if backup fails (still attempts backup first).
+  --dry-run             Show intended changes without touching the configuration.
+  --help                Display this help message.
+
+Examples:
+  tek-configure-wireless --base-ssid homewifi --base-pass StrongPass123
+  tek-configure-wireless --base-ssid homewifi --base-pass StrongPass123 --dry-run
+  tek-configure-wireless --show
+EOF
+}
+
+parse_args() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --base-ssid)
+                [ "$#" -ge 2 ] || die "--base-ssid requires a value."
+                BASE_SSID="$2"
+                shift 2
+                ;;
+            --base-pass)
+                [ "$#" -ge 2 ] || die "--base-pass requires a value."
+                BASE_PASS="$2"
+                shift 2
+                ;;
+            --guest-prefix)
+                [ "$#" -ge 2 ] || die "--guest-prefix requires a value."
+                GUEST_PREFIX="$2"
+                shift 2
+                ;;
+            --guest-pass-suffix)
+                [ "$#" -ge 2 ] || die "--guest-pass-suffix requires a value."
+                GUEST_PASS_SUFFIX="$2"
+                shift 2
+                ;;
+            --show)
+                SHOW_ONLY=1
+                shift
+                ;;
+            --24g-suffix)
+                [ "$#" -ge 2 ] || die "--24g-suffix requires a value."
+                TWOFOUR_SUFFIX="$2"
+                shift 2
+                ;;
+            --no-reload)
+                NO_RELOAD=1
+                shift
+                ;;
+            --no-backup)
+                FORCE_BACKUP=1
+                BACKUP_ROOT=""
+                shift
+                ;;
+            --force)
+                FORCE_BACKUP=1
+                shift
+                ;;
+            --dry-run)
+                DRY_RUN=1
+                shift
+                ;;
+            --help|-h)
+                usage
+                exit 0
+                ;;
+            *)
+                die "Unknown option: $1 (use --help for usage)."
+                ;;
+        esac
+    done
+
+    if [ "$SHOW_ONLY" -eq 0 ]; then
+        [ -n "$BASE_SSID" ] || die "--base-ssid is required."
+    fi
+}
+
+# --- Environment discovery ----------------------------------------------------
+
+verify_environment() {
+    [ "$(id -u 2>/dev/null || echo 0)" -eq 0 ] || die "Run this script as root on the gateway."
+    require_cmd uci
+    require_cmd date
+    require_cmd cp
+    require_cmd mkdir
+    if [ "$DRY_RUN" -eq 0 ] && [ "$NO_RELOAD" -eq 0 ]; then
+        if ! command -v wifi >/dev/null 2>&1; then
+            warn "'wifi' helper not found; will skip wireless reload."
+            NO_RELOAD=1
+        fi
+    fi
+}
+
+create_backup() {
+    [ "$DRY_RUN" -eq 0 ] || return 0
+    [ -n "$BACKUP_ROOT" ] || {
+        log "Skipping backups (--no-backup)."
+        return 0
+    }
+    local stamp backup_dir
+    stamp=$(date '+%Y%m%d-%H%M%S')
+    backup_dir="${BACKUP_ROOT}/tek-configure-wireless-backup-${stamp}"
+    if ! mkdir -p "$backup_dir"; then
+        if [ "$FORCE_BACKUP" -eq 1 ]; then
+            warn "Backup directory creation failed; continuing due to --force."
+            return 0
+        fi
+        die "Failed to create backup directory '$backup_dir'."
+    fi
+
+    umask 077
+    if ! uci export wireless >"${backup_dir}/wireless.uciexport"; then
+        if [ "$FORCE_BACKUP" -eq 1 ]; then
+            warn "Unable to export wireless config; proceeding due to --force."
+        else
+            die "Failed to export wireless configuration."
+        fi
+    fi
+    if ! cp /etc/config/wireless "${backup_dir}/wireless.config"; then
+        if [ "$FORCE_BACKUP" -eq 1 ]; then
+            warn "Failed to copy /etc/config/wireless; proceeding due to --force."
+        else
+            die "Could not back up /etc/config/wireless."
+        fi
+    fi
+    add_summary "Backup stored in ${backup_dir}"
+}
+
+# --- Wireless helpers ---------------------------------------------------------
+
+detect_band() {
+    # Determine the radio band for a wifi-iface's parent device (2.4 vs 5 GHz).
+    local device="$1" standard channel
+    [ -n "$device" ] || {
+        printf '%s' "unknown"
+        return 0
+    }
+    standard=$(uci -q get "wireless.${device}.standard" 2>/dev/null || printf '')
+    case "$standard" in
+        *bgn*|*bg*|*gn*|*2g*)
+            printf '%s' "2g"
+            return 0
+            ;;
+        *ac*|*an*|*5g*)
+            printf '%s' "5g"
+            return 0
+            ;;
+    esac
+    channel=$(uci -q get "wireless.${device}.channel" 2>/dev/null || printf '')
+    case "$channel" in
+        ''|auto)
+            ;;
+        [0-9]|1[0-4])
+            printf '%s' "2g"
+            return 0
+            ;;
+        *)
+            printf '%s' "5g"
+            return 0
+            ;;
+    esac
+    printf '%s' "unknown"
+}
+
+find_ap_for_iface() {
+    # Map a wifi-iface section to its wifi-ap companion (stores PSK, isolation).
+    local iface="$1" entry section bound
+    for entry in $(uci -q show wireless | grep '=wifi-ap$' | cut -d'=' -f1); do
+        section=${entry#wireless.}
+        bound=$(uci -q get "wireless.${section}.iface" 2>/dev/null || printf '')
+        if [ "$bound" = "$iface" ]; then
+            printf '%s' "$section"
+            return 0
+        fi
+    done
+    return 1
+}
+
+is_guest_iface() {
+    # Identify guest WLANs via heuristics (network name, SSID content, isolation).
+    local iface="$1" network ssid ap_section iso public
+
+    network=$(uci -q get "wireless.${iface}.network" 2>/dev/null || printf '')
+    ssid=$(uci -q get "wireless.${iface}.ssid" 2>/dev/null || printf '')
+    if printf '%s' "$network" | tr '[:upper:]' '[:lower:]' | grep -q 'guest'; then
+        printf '%s' "1"
+        return 0
+    fi
+    if printf '%s' "$ssid" | tr '[:upper:]' '[:lower:]' | grep -q 'guest'; then
+        printf '%s' "1"
+        return 0
+    fi
+    ap_section=$(find_ap_for_iface "$iface" || printf '')
+    if [ -n "$ap_section" ]; then
+        iso=$(uci -q get "wireless.${ap_section}.ap_isolation" 2>/dev/null || printf '0')
+        public=$(uci -q get "wireless.${ap_section}.public" 2>/dev/null || printf '')
+        if [ "$iso" = "1" ] || [ "$public" = "0" ]; then
+            printf '%s' "1"
+            return 0
+        fi
+    fi
+    printf '%s' "0"
+}
+
+build_ssid() {
+    # Compose a new SSID using base, band classification, and guest flag.
+    local band="$1" is_guest="$2" name="$BASE_SSID"
+    [ "$band" = "2g" ] && name="${name}${TWOFOUR_SUFFIX}"
+    [ "$is_guest" = "1" ] && name="${GUEST_PREFIX}${name}"
+    printf '%s' "$name"
+}
+
+build_pass() {
+    # Construct passphrase; guests get a dedicated suffix for clarity.
+    local is_guest="$1" pass="$BASE_PASS"
+    if [ -z "$pass" ]; then
+        printf '%s' ""
+        return 0
+    fi
+    [ "$is_guest" = "1" ] && pass="${pass}${GUEST_PASS_SUFFIX}"
+    printf '%s' "$pass"
+}
+
+trim_to_length() {
+    # Trim a string to a maximum length (default 32 chars for SSIDs).
+    local value="$1" maxlen="$2" length trimmed
+    length=${#value}
+    if [ "$length" -le "$maxlen" ]; then
+        printf '%s' "$value"
+        return 0
+    fi
+    warn "Value '$value' exceeds ${maxlen} characters and will be truncated."
+    trimmed=$(printf '%s' "$value" | cut -c1-"$maxlen")
+    printf '%s' "$trimmed"
+}
+
+update_iface() {
+    # Apply SSID/password updates for a single wifi-iface section.
+    local iface="$1" device mode disabled band is_guest new_ssid ap_section \
+        security new_pass old_ssid old_pass length
+
+    mode=$(uci -q get "wireless.${iface}.mode" 2>/dev/null || printf '')
+    [ "$mode" = "ap" ] || return 0
+
+    disabled=$(uci -q get "wireless.${iface}.state" 2>/dev/null || printf '1')
+    if [ "$disabled" != "1" ] && [ "$disabled" != "0" ]; then
+        warn "Unrecognized state for wireless.${iface}; skipping."
+        return 0
+    fi
+
+    device=$(uci -q get "wireless.${iface}.device" 2>/dev/null || printf '')
+    band=$(detect_band "$device")
+    is_guest=$(is_guest_iface "$iface")
+    old_ssid=$(uci -q get "wireless.${iface}.ssid" 2>/dev/null || printf '')
+    new_ssid=$(build_ssid "$band" "$is_guest")
+    new_ssid=$(trim_to_length "$new_ssid" 32)
+
+    if [ "$DRY_RUN" -eq 0 ]; then
+        uci set "wireless.${iface}.ssid=${new_ssid}"
+    else
+        log "[dry-run] would set wireless.${iface}.ssid='${new_ssid}'"
+    fi
+
+    ap_section=$(find_ap_for_iface "$iface" || printf '')
+    if [ -n "$ap_section" ]; then
+        security=$(uci -q get "wireless.${ap_section}.security_mode" 2>/dev/null || printf '')
+        case "$security" in
+            wpa2-psk|wpa-wpa2-psk|wpa3-psk)
+                if [ -n "$BASE_PASS" ]; then
+                    old_pass=$(uci -q get "wireless.${ap_section}.wpa_psk_key" 2>/dev/null || printf '')
+                    new_pass=$(build_pass "$is_guest")
+                    if [ "${#new_pass}" -lt 8 ]; then
+                        warn "Generated passphrase '${new_pass}' is shorter than WPA minimum (8 characters); skipping update for ${ap_section}."
+                    else
+                        if [ "$DRY_RUN" -eq 0 ]; then
+                            uci set "wireless.${ap_section}.wpa_psk_key=${new_pass}"
+                        else
+                            log "[dry-run] would set wireless.${ap_section}.wpa_psk_key='${new_pass}'"
+                        fi
+                        add_summary "SSID ${old_ssid} -> ${new_ssid} | PSK $(mask_secret "$old_pass") -> $(mask_secret "$new_pass")"
+                    fi
+                else
+                    warn "No --base-pass supplied; skipping PSK update for ${ap_section}."
+                    add_summary "SSID ${old_ssid} -> ${new_ssid} | PSK unchanged"
+                fi
+                ;;
+            none|open)
+                warn "Interface ${iface} uses open auth; only SSID updated."
+                add_summary "SSID ${old_ssid} -> ${new_ssid} | Open network"
+                ;;
+            wep*)
+                warn "Interface ${iface} uses WEP; not updating keys automatically."
+                add_summary "SSID ${old_ssid} -> ${new_ssid} | WEP key untouched"
+                ;;
+            *)
+                warn "Unsupported security mode '${security}' on ${ap_section}; PSK not updated."
+                add_summary "SSID ${old_ssid} -> ${new_ssid} | Security ${security}"
+                ;;
+        esac
+    else
+        warn "No wifi-ap companion found for ${iface}; updated SSID only."
+        add_summary "SSID ${old_ssid} -> ${new_ssid} | No PSK section"
+    fi
+}
+
+apply_changes() {
+    local iface
+    for iface in $(uci -q show wireless | grep '=wifi-iface$' | cut -d'=' -f1 | cut -d'.' -f2); do
+        update_iface "$iface"
+    done
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        log "Dry run complete; no changes applied."
+        return 0
+    fi
+
+    if ! uci commit wireless; then
+        die "uci commit wireless failed."
+    fi
+
+    if [ "$NO_RELOAD" -eq 0 ]; then
+        if ! wifi reload >/dev/null 2>&1; then
+            warn "wifi reload failed; consider rebooting or running 'wifi' manually."
+        else
+            add_summary "wifi reload executed successfully"
+        fi
+    else
+        add_summary "wifi reload skipped (per option)"
+    fi
+}
+
+print_report() {
+    printf '\n=== tek-configure-wireless report ===\n'
+    if [ -n "$SUMMARY" ]; then
+        printf '%s' "$SUMMARY"
+    else
+        printf 'No SSID sections processed.\n'
+    fi
+    if [ -n "$WARNINGS" ]; then
+        printf '\nWarnings:\n'
+        printf '%s' "$WARNINGS"
+    fi
+    printf '=== end ===\n'
+}
+
+# --- Main ---------------------------------------------------------------------
+
+parse_args "$@"
+verify_environment
+if [ "$SHOW_ONLY" -eq 1 ]; then
+    print_current_config
+    exit 0
+fi
+create_backup
+apply_changes
+print_report
+
+exit 0
